@@ -412,6 +412,8 @@ export {
 	type ModelRouteRequest,
 	VIRTUAL_MODEL_STATE_ENTRY,
 	type VirtualModelDefinition,
+	type VirtualModelErrorDecision,
+	type VirtualModelErrorRequest,
 	type VirtualModelStateData,
 } from "./core/virtual-models.ts";
 // Built-in extensions. The CLI loads them; SDK sessions add them to their extension factories.

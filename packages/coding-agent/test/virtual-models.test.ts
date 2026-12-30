@@ -440,4 +440,106 @@ describe("createAgentSession with virtual models", () => {
 		await session.prompt("again");
 		expect(lastModelChange()).toMatchObject({ provider: "faux", modelId: "small" });
 	});
+
+	it("switches immediately to a fallback physical model on non-retryable error via onRouteError", async () => {
+		const { runtime, faux } = await createRuntime();
+		const routedModels: string[] = [];
+		const errorEvents: Array<{ model: string; attempt: number; error?: string }> = [];
+		runtime.registerVirtualModel({
+			provider: "router",
+			id: "fallback",
+			name: "Fallback",
+			thinkingLevels: ["off", "high"],
+			route(request) {
+				const targetId = request.failed?.model.id === "large" ? "small" : "large";
+				routedModels.push(targetId);
+				return { model: runtime.getModel("faux", targetId)!, thinkingLevel: request.thinkingLevel };
+			},
+			onRouteError(request) {
+				errorEvents.push({
+					model: request.failed.model.id,
+					attempt: request.fallbackAttempt,
+					error: request.failed.message.errorMessage,
+				});
+				if (request.failed.model.id === "large") {
+					return { action: "fallback", delayMs: 0 };
+				}
+				return { action: "stop" };
+			},
+		});
+		await runtime.refresh({ allowNetwork: false });
+		const fallbackVirtual = runtime.getModel("router", "fallback")!;
+
+		faux.setResponses([
+			{
+				...fauxAssistantMessage(""),
+				stopReason: "error",
+				errorMessage: "HTTP 401: Invalid API key",
+			},
+			fauxAssistantMessage("recovered by backup"),
+		]);
+
+		const { session } = await createAgentSession({
+			cwd: tempDir,
+			agentDir: tempDir,
+			modelRuntime: runtime,
+			sessionManager: SessionManager.inMemory(tempDir),
+			resourceLoader: createTestResourceLoader(),
+			model: fallbackVirtual,
+		});
+		onTestFinished(() => session.dispose());
+
+		await session.prompt("hello");
+
+		expect(routedModels).toEqual(["large", "small"]);
+		expect(errorEvents).toEqual([{ model: "large", attempt: 0, error: "HTTP 401: Invalid API key" }]);
+		const assistants = session.messages.filter((m) => m.role === "assistant");
+		expect(assistants).toHaveLength(1);
+		expect(assistants[0]).toMatchObject({ provider: "faux", model: "small", stopReason: "stop" });
+	});
+
+	it("stops cleanly when onRouteError returns stop and enforces fallback safety ceiling", async () => {
+		const { runtime, faux } = await createRuntime();
+		let errorCalls = 0;
+		runtime.registerVirtualModel({
+			provider: "router",
+			id: "stop-after-two",
+			name: "Stop After Two",
+			route(request) {
+				const id = request.failed?.model.id === "large" ? "small" : "large";
+				return { model: runtime.getModel("faux", id)!, thinkingLevel: "off" };
+			},
+			onRouteError(request) {
+				errorCalls++;
+				return request.fallbackAttempt < 1 ? { action: "fallback", delayMs: 0 } : { action: "stop" };
+			},
+		});
+		await runtime.refresh({ allowNetwork: false });
+
+		faux.setResponses([
+			{ ...fauxAssistantMessage(""), stopReason: "error", errorMessage: "HTTP 401: Invalid API key" },
+			{ ...fauxAssistantMessage(""), stopReason: "error", errorMessage: "HTTP 402: Insufficient balance" },
+		]);
+
+		const { session } = await createAgentSession({
+			cwd: tempDir,
+			agentDir: tempDir,
+			modelRuntime: runtime,
+			sessionManager: SessionManager.inMemory(tempDir),
+			resourceLoader: createTestResourceLoader(),
+			model: runtime.getModel("router", "stop-after-two"),
+		});
+		onTestFinished(() => session.dispose());
+
+		await session.prompt("hello");
+
+		expect(errorCalls).toBe(2);
+		const lastAssistant = session.messages.filter((m) => m.role === "assistant").at(-1);
+		expect(lastAssistant).toMatchObject({
+			provider: "faux",
+			model: "small",
+			stopReason: "error",
+			errorMessage: "HTTP 402: Insufficient balance",
+		});
+	});
 });

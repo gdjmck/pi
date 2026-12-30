@@ -25,7 +25,7 @@ import {
 	isSyntheticPath,
 } from "../source-info.ts";
 import { time } from "../timings.ts";
-import type { ModelRouteRequest, VirtualModelDefinition } from "../virtual-models.ts";
+import type { ModelRouteRequest, VirtualModelDefinition, VirtualModelErrorRequest } from "../virtual-models.ts";
 import type {
 	EntryRenderer,
 	Extension,
@@ -550,6 +550,9 @@ function createExtensionAPI(
 			const definition: VirtualModelDefinition = {
 				...model,
 				route: (request) => model.route(request as ModelRouteRequest<TState>, runtime.createContext()),
+				onRouteError: model.onRouteError
+					? (request) => model.onRouteError!(request as VirtualModelErrorRequest<TState>, runtime.createContext())
+					: undefined,
 			};
 			applyRuntimeChange(() => runtime.registerVirtualModel(definition, extension.path));
 		},

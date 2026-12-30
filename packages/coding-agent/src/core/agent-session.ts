@@ -465,8 +465,10 @@ export class AgentSession {
 	private _branchSummaryAbortController: AbortController | undefined = undefined;
 
 	// Retry state
+	private static readonly _MAX_VIRTUAL_MODEL_FALLBACK_ATTEMPTS = 20;
 	private _retryAbortController: AbortController | undefined = undefined;
 	private _retryAttempt = 0;
+	private _fallbackAttempt = 0;
 	/**
 	 * Failed response that the next request repeats, set by auto-retry and overflow recovery. The
 	 * retry is routed with it as `failed`, since the context no longer contains it.
@@ -1294,15 +1296,18 @@ export class AgentSession {
 					this._overflowRecoveryAttempted = false;
 				}
 
-				// Reset retry counter immediately on successful assistant response
+				// Reset retry and virtual-model fallback counters immediately on successful assistant response
 				// This prevents accumulation across multiple LLM calls within a turn
-				if (assistantMsg.stopReason !== "error" && this._retryAttempt > 0) {
-					this._emit({
-						type: "auto_retry_end",
-						success: true,
-						attempt: this._retryAttempt,
-					});
-					this._retryAttempt = 0;
+				if (assistantMsg.stopReason !== "error") {
+					this._fallbackAttempt = 0;
+					if (this._retryAttempt > 0) {
+						this._emit({
+							type: "auto_retry_end",
+							success: true,
+							attempt: this._retryAttempt,
+						});
+						this._retryAttempt = 0;
+					}
 				}
 			}
 		}
@@ -1319,18 +1324,29 @@ export class AgentSession {
 
 	private _willRetryAfterAgentEnd(event: Extract<AgentEvent, { type: "agent_end" }>): boolean {
 		if (this._agentRunAbortRequested) return false;
+
+		let lastAssistant: AssistantMessage | undefined;
+		for (let i = event.messages.length - 1; i >= 0; i--) {
+			const message = event.messages[i];
+			if (message.role === "assistant") {
+				lastAssistant = message as AssistantMessage;
+				break;
+			}
+		}
+		if (!lastAssistant) return false;
+
+		if (
+			this._canAttemptVirtualModelFallback(lastAssistant) &&
+			this._fallbackAttempt < AgentSession._MAX_VIRTUAL_MODEL_FALLBACK_ATTEMPTS
+		) {
+			return true;
+		}
+
 		const settings = this.settingsManager.getRetrySettings();
 		if (!settings.enabled || this._retryAttempt >= settings.maxRetries) {
 			return false;
 		}
-
-		for (let i = event.messages.length - 1; i >= 0; i--) {
-			const message = event.messages[i];
-			if (message.role === "assistant") {
-				return this._isRetryableError(message as AssistantMessage);
-			}
-		}
-		return false;
+		return this._isRetryableError(lastAssistant);
 	}
 
 	private _findPersistedMessageEntryId(message: AgentMessage): string | undefined {
@@ -2055,6 +2071,7 @@ export class AgentSession {
 
 		// Compaction before the prompt may have scheduled a retry; the new prompt replaces it.
 		this._failedResponse = undefined;
+		this._fallbackAttempt = 0;
 		this._recordSelection();
 		// The run records the loadout in the transcript; restored tools that did not register by now
 		// are dropped, so a tool that never registers does not stay pending.
@@ -2074,6 +2091,7 @@ export class AgentSession {
 		} finally {
 			if (this._agentRunAbortRequested) this._finishCancelledRetry();
 			this._failedResponse = undefined;
+			this._fallbackAttempt = 0;
 			this._runSystemPromptOptions = undefined;
 			this._flushPendingBashMessages();
 			this._flushPendingCustomMessages();
@@ -2149,7 +2167,13 @@ export class AgentSession {
 		}
 		if (!message) return this.agent.hasQueuedMessages();
 
-		if (this._isRetryableError(message) && (await this._prepareRetry(message))) {
+		const fallbackAction = await this._prepareVirtualModelFallback(message);
+		if (fallbackAction === "continue") {
+			this._failedResponse = message;
+			return !this._agentRunAbortRequested;
+		}
+
+		if (fallbackAction !== "stop" && this._isRetryableError(message) && (await this._prepareRetry(message))) {
 			if (this._agentRunAbortRequested) this._finishCancelledRetry();
 			this._failedResponse = message;
 			return !this._agentRunAbortRequested;
@@ -3984,6 +4008,75 @@ export class AgentSession {
 	// =========================================================================
 	// Auto-Retry
 	// =========================================================================
+
+	/**
+	 * Whether a failed response can be evaluated by the selected virtual model's `onRouteError`
+	 * handler. Context overflow is handled by compaction first; user aborts never fall back.
+	 */
+	private _canAttemptVirtualModelFallback(message: AssistantMessage): boolean {
+		if (message.stopReason !== "error") return false;
+		const selectedModel = this.model;
+		if (!selectedModel || !isVirtualModel(selectedModel)) return false;
+		if (!this._modelRuntime.hasVirtualModelErrorHandler(selectedModel)) return false;
+		if (isContextOverflow(message, (this._modelForMessage(message) ?? selectedModel).contextWindow)) return false;
+		return true;
+	}
+
+	/**
+	 * Consult the selected virtual model's `onRouteError` handler when a routed physical model fails.
+	 * Returns `"continue"` to re-route immediately (or after `delayMs`), `"retry"` to defer to
+	 * standard auto-retry, `"stop"` to stop retrying, or `"none"` when no virtual handler applies.
+	 */
+	private async _prepareVirtualModelFallback(
+		message: AssistantMessage,
+	): Promise<"none" | "continue" | "retry" | "stop"> {
+		if (!this._canAttemptVirtualModelFallback(message)) return "none";
+		const selectedModel = this.model;
+		if (!selectedModel) return "none";
+		if (this._fallbackAttempt >= AgentSession._MAX_VIRTUAL_MODEL_FALLBACK_ATTEMPTS) {
+			this._fallbackAttempt = 0;
+			return "stop";
+		}
+
+		const state = getVirtualModelState(this.sessionManager.getBranch(), selectedModel.provider, selectedModel.id);
+		const projection = this.sessionManager.buildSessionProjection();
+		let decision: Awaited<ReturnType<ModelRuntime["decideVirtualModelError"]>>;
+		try {
+			decision = await this._modelRuntime.decideVirtualModelError(selectedModel, convertToLlm(projection.messages), {
+				failed: message,
+				fallbackAttempt: this._fallbackAttempt,
+				thinkingLevel: this.thinkingLevel,
+				state,
+			});
+		} catch {
+			this._fallbackAttempt = 0;
+			return "stop";
+		}
+
+		switch (decision.action) {
+			case "fallback": {
+				this._fallbackAttempt++;
+				this._omitRecoveryAttempt(message);
+				const delayMs = decision.delayMs ?? 0;
+				if (delayMs > 0) {
+					this._retryAbortController = new AbortController();
+					try {
+						await sleep(delayMs, this._retryAbortController.signal);
+					} catch {
+						return "stop";
+					} finally {
+						this._retryAbortController = undefined;
+					}
+				}
+				return this._agentRunAbortRequested ? "stop" : "continue";
+			}
+			case "retry":
+				return "retry";
+			case "stop":
+				this._fallbackAttempt = 0;
+				return "stop";
+		}
+	}
 
 	/**
 	 * Check if an error is retryable (overloaded, rate limit, server errors).

@@ -81,6 +81,29 @@ export interface ModelRoute<TState = unknown> {
 	state?: TState;
 }
 
+/** Request passed to `VirtualModelDefinition.onRouteError()` after a routed physical model fails. */
+export interface VirtualModelErrorRequest<TState = unknown> {
+	/** The selected virtual model. */
+	model: Model<Api>;
+	/** The selected thinking level. */
+	thinkingLevel: ModelThinkingLevel;
+	/** Physical model, thinking level, and failed assistant message. */
+	failed: { model: Model<Api>; thinkingLevel?: ModelThinkingLevel; message: AssistantMessage };
+	/** Number of fallback switches already performed during the current turn (0 on the first failure). */
+	fallbackAttempt: number;
+	/** Router state last stored on this session branch. */
+	state?: TState;
+	/** Conversation for this request, including system messages. */
+	messages: readonly Message[];
+	signal?: AbortSignal;
+}
+
+/** Recovery action chosen by a virtual model after a physical model request fails. */
+export type VirtualModelErrorDecision =
+	| { action: "fallback"; delayMs?: number; reason?: string }
+	| { action: "retry" }
+	| { action: "stop" };
+
 export interface VirtualModelDefinition<TState = unknown> {
 	/** Provider the virtual model is listed under. May be a provider with physical models. */
 	provider: string;
@@ -99,6 +122,14 @@ export interface VirtualModelDefinition<TState = unknown> {
 	input?: ("text" | "image")[];
 	/** Pick the physical model, which must have credentials, and thinking level for one request. */
 	route(request: ModelRouteRequest<TState>): ModelRoute<TState> | Promise<ModelRoute<TState>>;
+	/**
+	 * Optional recovery policy when a routed physical model returns an error (excluding user aborts
+	 * and context overflow). Allows multi-source fallback routers to switch immediately to another
+	 * physical model even on non-retryable errors such as 401/402/404 or quota exhaustion.
+	 */
+	onRouteError?(
+		request: VirtualModelErrorRequest<TState>,
+	): VirtualModelErrorDecision | Promise<VirtualModelErrorDecision>;
 }
 
 /** Whether a model or message names a virtual model. Failed routing leaves the virtual model on its message. */

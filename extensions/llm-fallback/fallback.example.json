@@ -1,0 +1,17 @@
+{
+	"virtualModel": {
+		"provider": "fallback",
+		"id": "auto",
+		"name": "Auto Fallback"
+	},
+	"sources": [
+		{ "provider": "xixiapi", "model": "gpt-6.2-sol" },
+		{ "provider": "xixiapi", "model": "gpt-6-luna" },
+		{ "provider": "openrouter-free", "model": "*" }
+	],
+	"cooldownMs": {
+		"transient": 120000,
+		"permanent": 1800000
+	},
+	"preferPrimaryOnUserTurn": true
+}

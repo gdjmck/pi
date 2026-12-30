@@ -102,7 +102,13 @@ import type {
 	ReadToolInput,
 	WriteToolInput,
 } from "../tools/index.ts";
-import type { ModelRoute, ModelRouteRequest, VirtualModelDefinition } from "../virtual-models.ts";
+import type {
+	ModelRoute,
+	ModelRouteRequest,
+	VirtualModelDefinition,
+	VirtualModelErrorDecision,
+	VirtualModelErrorRequest,
+} from "../virtual-models.ts";
 
 export type { ExecOptions, ExecResult } from "../exec.ts";
 export type {
@@ -2026,9 +2032,15 @@ export interface ExtensionAPI {
 // ============================================================================
 
 /** Virtual model registered via pi.registerVirtualModel(). */
-export interface ExtensionVirtualModel<TState = unknown> extends Omit<VirtualModelDefinition<TState>, "route"> {
+export interface ExtensionVirtualModel<TState = unknown>
+	extends Omit<VirtualModelDefinition<TState>, "route" | "onRouteError"> {
 	/** Like `VirtualModelDefinition.route`, with an extension context. */
 	route(request: ModelRouteRequest<TState>, ctx: ExtensionContext): ModelRoute<TState> | Promise<ModelRoute<TState>>;
+	/** Like `VirtualModelDefinition.onRouteError`, with an extension context. */
+	onRouteError?(
+		request: VirtualModelErrorRequest<TState>,
+		ctx: ExtensionContext,
+	): VirtualModelErrorDecision | Promise<VirtualModelErrorDecision>;
 }
 
 /** Configuration for registering a provider via pi.registerProvider(). */

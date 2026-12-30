@@ -92,12 +92,14 @@ import {
 	type ModelRoute,
 	type ModelRouteReason,
 	type VirtualModelDefinition,
+	type VirtualModelErrorDecision,
 	withVirtualModels,
 } from "./virtual-models.ts";
 
 interface RegisteredVirtualModel {
 	model: Model<Api>;
 	route: VirtualModelDefinition["route"];
+	onRouteError?: VirtualModelDefinition["onRouteError"];
 }
 
 interface ModelRuntimeSnapshot {
@@ -1049,7 +1051,11 @@ export class ModelRuntime implements Models {
 			throw new Error(`Virtual model ${providerId}/${id} conflicts with a physical model.`);
 		}
 		const models = this.virtualModels.get(providerId) ?? new Map<string, RegisteredVirtualModel>();
-		models.set(id, { model: createVirtualModel(definition), route: (request) => definition.route(request) });
+		models.set(id, {
+			model: createVirtualModel(definition),
+			route: (request) => definition.route(request),
+			onRouteError: definition.onRouteError ? (request) => definition.onRouteError!(request) : undefined,
+		});
 		this.virtualModels.set(providerId, models);
 		if (!this.recomposeProvider(providerId) && !this.snapshot.configuredProviders.has(providerId)) {
 			// A provider of only virtual models needs no credentials. Mark it configured now: session
@@ -1111,6 +1117,42 @@ export class ModelRuntime implements Models {
 		if (!target) throw new Error(`${routed}, which is not a physical model.`);
 		if (!this.hasConfiguredAuth(target.provider)) throw new Error(`${routed}, which has no credentials.`);
 		return { model: target, thinkingLevel: clampThinkingLevel(target, route.thinkingLevel), state: route.state };
+	}
+
+	/** Whether the virtual model defines an `onRouteError` recovery handler. */
+	hasVirtualModelErrorHandler(model: Model<Api>): boolean {
+		return this.virtualModels.get(model.provider)?.get(model.id)?.onRouteError !== undefined;
+	}
+
+	/**
+	 * Ask a virtual model how to recover after a routed physical model fails.
+	 * Returns `{ action: "stop" }` if the virtual model is missing, has no handler, or if the
+	 * failure happened during routing itself (no physical model was dispatched).
+	 */
+	async decideVirtualModelError(
+		model: Model<Api>,
+		messages: readonly Message[],
+		options: {
+			failed: AssistantMessage;
+			fallbackAttempt: number;
+			thinkingLevel: ModelThinkingLevel;
+			signal?: AbortSignal;
+			state?: unknown;
+		},
+	): Promise<VirtualModelErrorDecision> {
+		const virtual = this.virtualModels.get(model.provider)?.get(model.id);
+		if (!virtual?.onRouteError) return { action: "stop" };
+		const failedModel = this.getPhysicalModel(options.failed.provider, options.failed.model);
+		if (!failedModel) return { action: "stop" };
+		return await virtual.onRouteError({
+			model,
+			thinkingLevel: options.thinkingLevel,
+			failed: { model: failedModel, thinkingLevel: options.failed.thinkingLevel, message: options.failed },
+			fallbackAttempt: options.fallbackAttempt,
+			state: options.state,
+			messages,
+			signal: options.signal,
+		});
 	}
 
 	/** A catalog chat model that is not virtual. */
