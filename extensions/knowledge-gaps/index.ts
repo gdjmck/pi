@@ -2,6 +2,7 @@ import { appendFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext, ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import type { FallbackSourceSpec } from "../llm-fallback/config.ts";
+import { createTrackedCompleter, type UsagePurpose } from "../usage-tracker/types.ts";
 import { generateGapAnalysisReport, selectAnalystModel } from "./analyzer.ts";
 import {
 	extractKnowledgeGaps,
@@ -65,10 +66,16 @@ export function createKnowledgeGapsExtension(options: KnowledgeGapsExtensionOpti
 			}
 		};
 
-		const makeCompleter = (ctx: ExtensionContext): SimpleCompleter => {
-			if (options.complete) return options.complete;
-			return (model, context, streamOptions) =>
-				ctx.modelRegistry.streamSimple(model, context, streamOptions).result();
+		const makeCompleter = (ctx: ExtensionContext, purpose: UsagePurpose): SimpleCompleter => {
+			const base: SimpleCompleter =
+				options.complete ??
+				((model, context, streamOptions) => ctx.modelRegistry.streamSimple(model, context, streamOptions).result());
+			return createTrackedCompleter(base, {
+				events: pi.events,
+				purpose,
+				sessionId: ctx.sessionManager.getSessionId(),
+				now,
+			});
 		};
 
 		pi.on("session_start", (_event, ctx) => {
@@ -76,7 +83,10 @@ export function createKnowledgeGapsExtension(options: KnowledgeGapsExtensionOpti
 		});
 
 		pi.on("agent_end", (event, ctx) => {
-			const turn = extractLatestTurn(event.messages);
+			// Use the full session projection so turns that recovered via retry/fallback (`agent.continue()`)
+			// still retain the originating user message alongside the final assistant response.
+			const projected = ctx.sessionManager.buildSessionProjection().messages;
+			const turn = extractLatestTurn(projected.length > 0 ? projected : event.messages);
 			if (!turn) return;
 
 			const candidates = resolveExtractorCandidates(
@@ -94,7 +104,7 @@ export function createKnowledgeGapsExtension(options: KnowledgeGapsExtensionOpti
 			inFlight.add(controller);
 			const sessionId = ctx.sessionManager.getSessionId();
 			const existingTopics = store.listTopics().map((doc) => doc.topic);
-			const complete = makeCompleter(ctx);
+			const complete = makeCompleter(ctx, "knowledge-gaps:extract");
 
 			// Fire-and-forget: stay completely silent and never block the main conversation.
 			void extractKnowledgeGaps({
@@ -164,7 +174,7 @@ export function createKnowledgeGapsExtension(options: KnowledgeGapsExtensionOpti
 						const report = await generateGapAnalysisReport({
 							docs,
 							model: analyst,
-							complete: makeCompleter(ctx),
+							complete: makeCompleter(ctx, "knowledge-gaps:report"),
 						});
 						const reportPath = store.saveReport(report.markdown, now());
 						ctx.ui.notify(`分析报告已生成（模型: ${report.modelKey}）：\n${reportPath}`, "info");

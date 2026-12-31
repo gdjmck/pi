@@ -5,6 +5,7 @@ import { Type } from "typebox";
 import { selectAnalystModel } from "../knowledge-gaps/analyzer.ts";
 import { extractLatestTurn, resolveExtractorCandidates, type SimpleCompleter } from "../knowledge-gaps/extractor.ts";
 import type { FallbackSourceSpec } from "../llm-fallback/config.ts";
+import { createTrackedCompleter, type UsagePurpose } from "../usage-tracker/types.ts";
 import { consolidateMemories } from "./consolidator.ts";
 import { extractMemoryActions } from "./extractor.ts";
 import { formatRecalledPromptSection, recallRelevantMemories } from "./retriever.ts";
@@ -110,10 +111,16 @@ export function createMemoryExtension(options: MemoryExtensionOptions = {}): Ext
 			}
 		};
 
-		const makeCompleter = (ctx: ExtensionContext): SimpleCompleter => {
-			if (options.complete) return options.complete;
-			return (model, context, streamOptions) =>
-				ctx.modelRegistry.streamSimple(model, context, streamOptions).result();
+		const makeCompleter = (ctx: ExtensionContext, purpose: UsagePurpose): SimpleCompleter => {
+			const base: SimpleCompleter =
+				options.complete ??
+				((model, context, streamOptions) => ctx.modelRegistry.streamSimple(model, context, streamOptions).result());
+			return createTrackedCompleter(base, {
+				events: pi.events,
+				purpose,
+				sessionId: ctx.sessionManager.getSessionId(),
+				now,
+			});
 		};
 
 		pi.on("session_start", (_event, ctx) => {
@@ -257,7 +264,8 @@ export function createMemoryExtension(options: MemoryExtensionOptions = {}): Ext
 		});
 
 		pi.on("agent_end", (event, ctx) => {
-			const turn = extractLatestTurn(event.messages);
+			const projected = ctx.sessionManager.buildSessionProjection().messages;
+			const turn = extractLatestTurn(projected.length > 0 ? projected : event.messages);
 			if (!turn) return;
 
 			const candidates = resolveExtractorCandidates(
@@ -273,7 +281,7 @@ export function createMemoryExtension(options: MemoryExtensionOptions = {}): Ext
 
 			const controller = new AbortController();
 			inFlight.add(controller);
-			const complete = makeCompleter(ctx);
+			const complete = makeCompleter(ctx, "memory:extract");
 
 			void extractMemoryActions({
 				turn,
@@ -374,7 +382,7 @@ export function createMemoryExtension(options: MemoryExtensionOptions = {}): Ext
 							userEntries,
 							memoryEntries,
 							model,
-							complete: makeCompleter(ctx),
+							complete: makeCompleter(ctx, "memory:consolidate"),
 							now: now(),
 						});
 						await store.replaceConsolidated({
