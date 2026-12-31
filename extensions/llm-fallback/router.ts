@@ -1,8 +1,9 @@
-import type { Api, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
+import type { Api, Message, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { ModelRouteRequest } from "@earendil-works/pi-coding-agent";
-import type { FallbackConfig } from "./config.ts";
+import type { FallbackConfig, FallbackSourceSpec } from "./config.ts";
 
 export type FallbackErrorKind = "permanent" | "transient";
+export type FallbackTier = "simple" | "strong";
 
 export interface ResolvedFallbackCandidate {
 	key: string;
@@ -60,12 +61,38 @@ export function summarizeError(errorMessage: string | undefined, maxLen = 100): 
 	return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen)}...` : cleaned;
 }
 
-/** Stateful candidate selector and cooldown tracker for ordered multi-source LLM fallback. */
+function lastUserPromptText(messages: readonly Message[]): string {
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const message = messages[i];
+		if (message.role !== "user") continue;
+		if (typeof message.content === "string") return message.content.trim();
+		return message.content
+			.flatMap((block) => (block.type === "text" ? [block.text] : []))
+			.join("\n")
+			.trim();
+	}
+	return "";
+}
+
+/** Decide whether a tiered user turn explicitly requests the strong model tier (`high|xhigh|max` or `#deep`). */
+export function selectTierForRequest(request: ModelRouteRequest): FallbackTier {
+	if (request.thinkingLevel === "high" || request.thinkingLevel === "xhigh" || request.thinkingLevel === "max") {
+		return "strong";
+	}
+	const prompt = lastUserPromptText(request.messages);
+	if (/^(?:#deep|\/deep)(?:\s|$)/i.test(prompt)) {
+		return "strong";
+	}
+	return "simple";
+}
+
+/** Stateful candidate selector and cooldown tracker for ordered or tiered multi-source LLM fallback. */
 export class FallbackRouter {
 	private config: FallbackConfig;
 	private readonly now: () => number;
 	private readonly cooldowns = new Map<string, CooldownEntry>();
 	private readonly turnFailedKeys = new Set<string>();
+	private activeTurnTier: FallbackTier = "simple";
 
 	constructor(config: FallbackConfig, now: () => number = () => Date.now()) {
 		this.config = config;
@@ -85,8 +112,17 @@ export class FallbackRouter {
 		this.turnFailedKeys.clear();
 	}
 
+	private specsForTier(tier?: FallbackTier): readonly FallbackSourceSpec[] {
+		const routing = this.config.routing;
+		if (!routing || routing.mode !== "tiered") return this.config.sources;
+		const effectiveTier = tier ?? this.activeTurnTier;
+		return effectiveTier === "strong"
+			? [...routing.strongSources, ...routing.simpleSources]
+			: [...routing.simpleSources, ...routing.strongSources];
+	}
+
 	/** Expand configured specs (including `provider/*` wildcards) against currently available physical models. */
-	expandCandidates(availableModels: readonly Model<Api>[]): ResolvedFallbackCandidate[] {
+	expandCandidates(availableModels: readonly Model<Api>[], tier?: FallbackTier): ResolvedFallbackCandidate[] {
 		const byProvider = new Map<string, Model<Api>[]>();
 		const byKey = new Map<string, Model<Api>>();
 
@@ -102,7 +138,7 @@ export class FallbackRouter {
 		const resolved: ResolvedFallbackCandidate[] = [];
 		const seen = new Set<string>();
 
-		for (const spec of this.config.sources) {
+		for (const spec of this.specsForTier(tier)) {
 			if (spec.model === "*") {
 				for (const model of byProvider.get(spec.provider) ?? []) {
 					const key = modelKey(model.provider, model.id);
@@ -169,17 +205,22 @@ export class FallbackRouter {
 	/** Pick the physical model for the current route request. */
 	selectForRequest(request: ModelRouteRequest, availableModels: readonly Model<Api>[]): ResolvedFallbackCandidate {
 		const nowMs = this.now();
+		if (request.reason === "user") {
+			this.turnFailedKeys.clear();
+			this.activeTurnTier = selectTierForRequest(request);
+		}
+
 		const candidates = this.expandCandidates(availableModels);
 		if (candidates.length === 0) {
-			const configured = this.config.sources.map((s) => `${s.provider}/${s.model}`).join(", ");
+			const configured = this.specsForTier()
+				.map((s) => `${s.provider}/${s.model}`)
+				.join(", ");
 			throw new Error(
 				`No available fallback models match configured sources (${configured || "empty"}). Check credentials and /free-models.`,
 			);
 		}
 
-		if (request.reason === "user") {
-			this.turnFailedKeys.clear();
-		} else if (request.reason === "continuation") {
+		if (request.reason === "continuation") {
 			this.turnFailedKeys.clear();
 			if (request.previous) {
 				const prevKey = modelKey(request.previous.model.provider, request.previous.model.id);

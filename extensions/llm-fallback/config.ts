@@ -18,6 +18,14 @@ export interface FallbackSourceSpec {
 	thinkingLevel?: ModelThinkingLevel;
 }
 
+export type FallbackRoutingMode = "ordered" | "tiered";
+
+export interface FallbackRoutingConfig {
+	mode: FallbackRoutingMode;
+	simpleSources: FallbackSourceSpec[];
+	strongSources: FallbackSourceSpec[];
+}
+
 export interface FallbackConfig {
 	virtualModel: {
 		provider: string;
@@ -25,6 +33,7 @@ export interface FallbackConfig {
 		name: string;
 	};
 	sources: FallbackSourceSpec[];
+	routing?: FallbackRoutingConfig;
 	cooldownMs: {
 		transient: number;
 		permanent: number;
@@ -71,6 +80,42 @@ export function parseFallbackModelsEnv(raw: string | undefined): FallbackSourceS
 	return specs;
 }
 
+function parseSourceList(raw: unknown): FallbackSourceSpec[] {
+	if (!Array.isArray(raw)) return [];
+	const sources: FallbackSourceSpec[] = [];
+	for (const entry of raw) {
+		if (typeof entry === "string") {
+			sources.push(...parseFallbackModelsEnv(entry));
+			continue;
+		}
+		if (!isRecord(entry)) continue;
+		const provider = typeof entry.provider === "string" ? entry.provider.trim() : "";
+		const model = typeof entry.model === "string" ? entry.model.trim() : "";
+		if (!provider || !model) continue;
+		sources.push({
+			provider,
+			model,
+			thinkingLevel: parseThinkingLevel(entry.thinkingLevel),
+		});
+	}
+	return sources;
+}
+
+function buildTieredRouting(
+	mode: FallbackRoutingMode,
+	sources: readonly FallbackSourceSpec[],
+	explicitSimple: readonly FallbackSourceSpec[],
+	explicitStrong: readonly FallbackSourceSpec[],
+): FallbackRoutingConfig | undefined {
+	if (mode !== "tiered") return undefined;
+	const simpleSources: FallbackSourceSpec[] =
+		explicitSimple.length > 0 ? [...explicitSimple] : [{ provider: "openrouter-free", model: "*" }];
+	const inferredStrong = sources.filter((spec) => spec.provider !== "openrouter-free");
+	const strongSources: FallbackSourceSpec[] =
+		explicitStrong.length > 0 ? [...explicitStrong] : inferredStrong.length > 0 ? inferredStrong : [...sources];
+	return { mode: "tiered", simpleSources, strongSources };
+}
+
 function parseFallbackJson(raw: unknown): FallbackConfig | undefined {
 	if (!isRecord(raw)) return undefined;
 
@@ -81,24 +126,15 @@ function parseFallbackJson(raw: unknown): FallbackConfig | undefined {
 		name: typeof vm?.name === "string" && vm.name.trim() ? vm.name.trim() : DEFAULT_FALLBACK_NAME,
 	};
 
-	const sources: FallbackSourceSpec[] = [];
-	if (Array.isArray(raw.sources)) {
-		for (const entry of raw.sources) {
-			if (typeof entry === "string") {
-				sources.push(...parseFallbackModelsEnv(entry));
-				continue;
-			}
-			if (!isRecord(entry)) continue;
-			const provider = typeof entry.provider === "string" ? entry.provider.trim() : "";
-			const model = typeof entry.model === "string" ? entry.model.trim() : "";
-			if (!provider || !model) continue;
-			sources.push({
-				provider,
-				model,
-				thinkingLevel: parseThinkingLevel(entry.thinkingLevel),
-			});
-		}
-	}
+	const sources = parseSourceList(raw.sources);
+	const rawRouting = isRecord(raw.routing) ? raw.routing : undefined;
+	const mode: FallbackRoutingMode = rawRouting?.mode === "tiered" ? "tiered" : "ordered";
+	const routing = buildTieredRouting(
+		mode,
+		sources,
+		parseSourceList(rawRouting?.simpleSources),
+		parseSourceList(rawRouting?.strongSources),
+	);
 
 	const cooldown = isRecord(raw.cooldownMs) ? raw.cooldownMs : undefined;
 	const cooldownMs = {
@@ -108,7 +144,7 @@ function parseFallbackJson(raw: unknown): FallbackConfig | undefined {
 	const preferPrimaryOnUserTurn =
 		typeof raw.preferPrimaryOnUserTurn === "boolean" ? raw.preferPrimaryOnUserTurn : true;
 
-	return { virtualModel, sources, cooldownMs, preferPrimaryOnUserTurn };
+	return { virtualModel, sources, routing, cooldownMs, preferPrimaryOnUserTurn };
 }
 
 /**
@@ -136,8 +172,21 @@ export function loadFallbackConfig(options?: {
 	}
 
 	const envSources = parseFallbackModelsEnv(env.LLM_FALLBACK_MODELS);
+	const simpleEnv = parseFallbackModelsEnv(env.LLM_SIMPLE_MODELS);
+	const strongEnv = parseFallbackModelsEnv(env.LLM_STRONG_MODELS);
+	const modeRaw = env.LLM_ROUTING_MODE?.trim().toLowerCase();
+	const mode: FallbackRoutingMode =
+		modeRaw === "tiered" || (modeRaw !== "ordered" && (simpleEnv.length > 0 || strongEnv.length > 0))
+			? "tiered"
+			: "ordered";
+
 	const sources: FallbackSourceSpec[] =
-		envSources.length > 0 ? envSources : [{ provider: "openrouter-free", model: "*" }];
+		envSources.length > 0
+			? envSources
+			: mode === "tiered"
+				? [...simpleEnv, ...strongEnv, { provider: "openrouter-free", model: "*" }]
+				: [{ provider: "openrouter-free", model: "*" }];
+	const routing = buildTieredRouting(mode, sources, simpleEnv, strongEnv);
 
 	return {
 		config: {
@@ -147,12 +196,18 @@ export function loadFallbackConfig(options?: {
 				name: DEFAULT_FALLBACK_NAME,
 			},
 			sources,
+			routing,
 			cooldownMs: {
 				transient: DEFAULT_TRANSIENT_COOLDOWN_MS,
 				permanent: DEFAULT_PERMANENT_COOLDOWN_MS,
 			},
 			preferPrimaryOnUserTurn: true,
 		},
-		sourceLabel: envSources.length > 0 ? "env:LLM_FALLBACK_MODELS" : "default(openrouter-free/*)",
+		sourceLabel:
+			mode === "tiered"
+				? "env:tiered"
+				: envSources.length > 0
+					? "env:LLM_FALLBACK_MODELS"
+					: "default(openrouter-free/*)",
 	};
 }

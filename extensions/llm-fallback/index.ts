@@ -123,10 +123,19 @@ export function createLlmFallbackExtension(options: LlmFallbackExtensionOptions 
 				const cfg = router.getConfig();
 				const statuses = router.getStatus(ctx.modelRegistry.getAvailable());
 				const lines = [
-					`Virtual model: ${cfg.virtualModel.provider}/${cfg.virtualModel.id} (config: ${loaded.sourceLabel})`,
-					`Configured specs: ${cfg.sources.map((s) => `${s.provider}/${s.model}`).join(" -> ")}`,
-					`Resolved candidates (${statuses.length}):`,
+					`Virtual model: ${cfg.virtualModel.provider}/${cfg.virtualModel.id} (config: ${loaded.sourceLabel}, mode: ${cfg.routing?.mode ?? "ordered"})`,
 				];
+				if (cfg.routing?.mode === "tiered") {
+					lines.push(
+						`Simple pool (default): ${cfg.routing.simpleSources.map((s) => `${s.provider}/${s.model}`).join(" -> ")}`,
+					);
+					lines.push(
+						`Strong pool (/thinking high or #deep): ${cfg.routing.strongSources.map((s) => `${s.provider}/${s.model}`).join(" -> ")}`,
+					);
+				} else {
+					lines.push(`Configured specs: ${cfg.sources.map((s) => `${s.provider}/${s.model}`).join(" -> ")}`);
+				}
+				lines.push(`Resolved candidates (${statuses.length}):`);
 				if (statuses.length === 0) {
 					lines.push("  (none currently available - check credentials or run /free-models refresh)");
 				} else {
