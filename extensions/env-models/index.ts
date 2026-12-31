@@ -4,21 +4,22 @@ import {
 	discoverEnvRelays,
 	type EnvRelayConfig,
 	type LoadedDotEnv,
-	loadProjectDotEnv,
+	loadDotEnvCascade,
 	maskSecret,
 } from "./env-config.ts";
 
 /**
- * Loads `<cwd>/.env` into the process environment (without overriding external env vars),
- * applies optional `OPENROUTER_BASE_URL` overrides, and registers `RELAY_<N>_*` custom relays.
+ * Loads `.env` in priority order (`<cwd>/.env` -> `<agentDir>/.env` -> `<repoRoot>/.env`) without
+ * overriding external env vars, applies optional `OPENROUTER_BASE_URL` overrides, and registers
+ * `RELAY_<N>_*` custom relays.
  */
 export default function envModelsExtension(pi: ExtensionAPI): void {
-	let lastLoaded: LoadedDotEnv = { path: "", found: false, loadedKeys: [] };
+	let lastLoaded: LoadedDotEnv[] = [];
 	let activeRelays: EnvRelayConfig[] = [];
 	const registeredRelayIds = new Set<string>();
 
 	const applyFromCwd = (cwd: string): void => {
-		lastLoaded = loadProjectDotEnv(cwd);
+		lastLoaded = loadDotEnvCascade({ cwd });
 
 		const openrouterBaseUrl = process.env.OPENROUTER_BASE_URL?.trim();
 		if (openrouterBaseUrl) {
@@ -60,8 +61,13 @@ export default function envModelsExtension(pi: ExtensionAPI): void {
 				await ctx.modelRegistry.refresh({ allowNetwork: false });
 			}
 
+			const foundFiles = lastLoaded.filter((item) => item.found);
+			const dotenvSummary =
+				foundFiles.length > 0
+					? foundFiles.map((item) => `${item.path} (${item.loadedKeys.length} key(s))`).join(" -> ")
+					: "(none found)";
 			const lines = [
-				`Dotenv: ${lastLoaded.found ? lastLoaded.path : "(not found)"} (loaded ${lastLoaded.loadedKeys.length} key(s))`,
+				`Dotenv: ${dotenvSummary}`,
 				`OpenRouter key: ${maskSecret(process.env.OPENROUTER_API_KEY)}`,
 				`OpenRouter baseUrl: ${process.env.OPENROUTER_BASE_URL?.trim() || "https://openrouter.ai/api/v1 (default)"}`,
 			];

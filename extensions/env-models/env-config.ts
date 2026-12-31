@@ -1,7 +1,10 @@
 import { existsSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { Api } from "@earendil-works/pi-ai";
-import type { ProviderConfig, ProviderModelConfig } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, type ProviderConfig, type ProviderModelConfig } from "@earendil-works/pi-coding-agent";
+
+const DEFAULT_REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 
 export interface LoadedDotEnv {
 	path: string;
@@ -70,6 +73,32 @@ export function loadProjectDotEnv(
 		loadedKeys.push(key);
 	}
 	return { path: filePath, found: true, loadedKeys };
+}
+
+/**
+ * Load `.env` files in priority order without overwriting already-populated keys:
+ * external process env > `<cwd>/.env` > `<agentDir>/.env` > `<repoRoot>/.env`.
+ */
+export function loadDotEnvCascade(options: {
+	cwd: string;
+	agentDir?: string;
+	repoRoot?: string;
+	targetEnv?: Record<string, string | undefined>;
+}): LoadedDotEnv[] {
+	const targetEnv = options.targetEnv ?? process.env;
+	const agentDir = options.agentDir ?? getAgentDir();
+	const repoRoot = options.repoRoot ?? DEFAULT_REPO_ROOT;
+	const candidateDirs = [options.cwd, agentDir, repoRoot].filter((dir): dir is string => Boolean(dir?.trim()));
+
+	const seenPaths = new Set<string>();
+	const results: LoadedDotEnv[] = [];
+	for (const dir of candidateDirs) {
+		const envPath = resolve(dir, ".env");
+		if (seenPaths.has(envPath)) continue;
+		seenPaths.add(envPath);
+		results.push(loadProjectDotEnv(dir, targetEnv));
+	}
+	return results;
 }
 
 function trimTrailingSlashes(value: string): string {

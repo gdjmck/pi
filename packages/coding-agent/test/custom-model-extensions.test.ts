@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "vit
 import {
 	buildRelayProviderConfig,
 	discoverEnvRelays,
+	loadDotEnvCascade,
 	loadProjectDotEnv,
 	parseDotEnv,
 } from "../../../extensions/env-models/env-config.ts";
@@ -99,6 +100,29 @@ describe("Phase 1: env-models", () => {
 		const providerConfig = buildRelayProviderConfig(relays[0]);
 		expect(providerConfig.apiKey).toBe("$RELAY_1_API_KEY");
 		expect(providerConfig.models?.map((m) => m.id)).toEqual(["gpt-6.2-sol", "gpt-6-luna"]);
+	});
+
+	it("cascades .env files with precedence external > cwd > agentDir > repoRoot", () => {
+		const cwdDir = mkdtempSync(join(tempDir, "cwd-"));
+		const agentDir = mkdtempSync(join(tempDir, "agent-"));
+		const repoDir = mkdtempSync(join(tempDir, "repo-"));
+
+		writeFileSync(join(cwdDir, ".env"), "SHARED=from-cwd\nCWD_ONLY=1\n", "utf8");
+		writeFileSync(join(agentDir, ".env"), "SHARED=from-agent\nAGENT_ONLY=2\nFALLBACK_KEY=from-agent\n", "utf8");
+		writeFileSync(join(repoDir, ".env"), "SHARED=from-repo\nFALLBACK_KEY=from-repo\nREPO_ONLY=3\n", "utf8");
+
+		const targetEnv: Record<string, string | undefined> = { EXTERNAL: "keep" };
+		const loaded = loadDotEnvCascade({ cwd: cwdDir, agentDir, repoRoot: repoDir, targetEnv });
+
+		expect(loaded.filter((item) => item.found)).toHaveLength(3);
+		expect(targetEnv).toEqual({
+			EXTERNAL: "keep",
+			SHARED: "from-cwd",
+			CWD_ONLY: "1",
+			AGENT_ONLY: "2",
+			FALLBACK_KEY: "from-agent",
+			REPO_ONLY: "3",
+		});
 	});
 });
 
