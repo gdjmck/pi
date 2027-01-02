@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "vit
 import { createAsyncUpgradeExtension } from "../../../extensions/async-upgrade/index.ts";
 import { createLlmFallbackExtension } from "../../../extensions/llm-fallback/index.ts";
 import { OPENROUTER_FREE_PROVIDER_ID } from "../../../extensions/openrouter-free/catalog.ts";
-import { createUsageTrackerExtension } from "../../../extensions/usage-tracker/index.ts";
+import { createUsageTrackerExtension, USAGE_REPORT_MESSAGE_TYPE } from "../../../extensions/usage-tracker/index.ts";
 import {
 	aggregateUsageRecords,
 	formatRecentUsage,
@@ -276,5 +276,106 @@ describe("Phase 8: end-to-end /usage across main fallback and background extensi
 		expect(notifications[0]).toContain("async-upgrade:judge");
 		expect(notifications[0]).toContain("async-upgrade:upgrade");
 		expect(notifications[1]).toContain("最近 4 次底层 LLM 调用");
+	});
+
+	it("outputs /usage in print mode without UI and appends durable custom entries in tui/json modes", async () => {
+		const usageDir = join(tempDir, "usage");
+		const store = new LlmUsageStore(usageDir);
+		store.append({
+			timestamp: "2026-12-31T08:00:00.000Z",
+			sessionId: "s-1",
+			purpose: "main",
+			provider: "xixiapi",
+			model: "gpt-6.2-sol",
+			api: "openai-responses",
+			status: "ok",
+			inputTokens: 120,
+			outputTokens: 80,
+			cacheReadTokens: 0,
+			cacheWriteTokens: 0,
+			reasoningTokens: 0,
+			totalTokens: 200,
+			costTotal: 0.002,
+			durationMs: 500,
+		});
+
+		const runtime = await ModelRuntime.create({
+			credentials: AuthStorage.inMemory(),
+			modelsStore: new InMemoryModelsStore(),
+			modelsPath: null,
+			allowModelNetwork: false,
+		});
+		const outputs: string[] = [];
+		const fixedNow = () => new Date("2026-12-31T09:00:00.000Z");
+		const extensionsResult = await createTestExtensionsResult(
+			[
+				createUsageTrackerExtension({
+					storageDir: usageDir,
+					now: fixedNow,
+					writeOutput: (chunk) => outputs.push(chunk),
+				}),
+			],
+			tempDir,
+		);
+
+		const { session } = await createAgentSession({
+			cwd: tempDir,
+			agentDir: tempDir,
+			modelRuntime: runtime,
+			sessionManager: SessionManager.inMemory(tempDir),
+			resourceLoader: createTestResourceLoader({ extensionsResult }),
+		});
+		onTestFinished(() => session.dispose());
+
+		// 1. Print mode (no UI): must write output rather than dropping via noOpUIContext.notify.
+		await session.bindExtensions({ mode: "print" });
+		await session.prompt("/usage all");
+		expect(outputs).toHaveLength(1);
+		expect(outputs[0]).toContain("总计: 1 次调用");
+		expect(outputs[0]).toContain("xixiapi/gpt-6.2-sol");
+
+		// 2. TUI mode: emits a displayable custom message (with message renderer), excluded from LLM context.
+		const notifications: string[] = [];
+		const messageEndRoles: string[] = [];
+		const unsubscribeTui = session.subscribe((event) => {
+			if (event.type === "message_end") {
+				messageEndRoles.push(event.message.role);
+			}
+		});
+		await session.bindExtensions({ uiContext: makeTestUiContext(notifications), mode: "tui" });
+		expect(session.extensionRunner?.getMessageRenderer(USAGE_REPORT_MESSAGE_TYPE)).toBeDefined();
+		await session.prompt("/usage all");
+		unsubscribeTui();
+
+		expect(messageEndRoles).toEqual(["custom"]);
+		const customMessages = session.sessionManager
+			.getEntries()
+			.filter((entry) => entry.type === "custom_message" && entry.customType === USAGE_REPORT_MESSAGE_TYPE);
+		expect(customMessages).toHaveLength(1);
+		expect((customMessages[0] as { content?: string }).content).toContain("总计: 1 次调用");
+		expect(notifications).toHaveLength(0);
+
+		// Verify `context` hook strips `/usage` display messages before any LLM turn.
+		const contextResult = await session.extensionRunner?.emitContext(
+			session.sessionManager.buildSessionProjection().messages,
+		);
+		expect(contextResult).toEqual([]);
+
+		// 3. RPC mode: emits both `message_end` (role="custom") and `notify` for external GUI/RPC clients.
+		outputs.length = 0;
+		notifications.length = 0;
+		const rpcEvents: string[] = [];
+		const unsubscribeRpc = session.subscribe((event) => {
+			if (event.type === "message_end" && event.message.role === "custom") {
+				rpcEvents.push(event.message.customType);
+			}
+		});
+		await session.bindExtensions({ uiContext: makeTestUiContext(notifications), mode: "rpc" });
+		await session.prompt("/usage path");
+		unsubscribeRpc();
+		expect(outputs).toHaveLength(0);
+		expect(rpcEvents).toEqual([USAGE_REPORT_MESSAGE_TYPE]);
+		expect(notifications).toHaveLength(1);
+		expect(notifications[0]).toContain("用量目录:");
 	});
 });

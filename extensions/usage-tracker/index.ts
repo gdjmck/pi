@@ -1,4 +1,5 @@
-import type { ExtensionAPI, ExtensionFactory } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionFactory } from "@earendil-works/pi-coding-agent";
+import { Box, Text } from "@earendil-works/pi-tui";
 import { formatRecentUsage, formatUsageReport, LlmUsageStore, parseUsageRecord } from "./store.ts";
 import {
 	buildUsageRecordFromMessage,
@@ -7,10 +8,13 @@ import {
 	type UsageTrackerConfig,
 } from "./types.ts";
 
+export const USAGE_REPORT_MESSAGE_TYPE = "usage-report";
+
 export interface UsageTrackerExtensionOptions {
 	storageDir?: string;
 	env?: Record<string, string | undefined>;
 	now?: () => Date;
+	writeOutput?: (text: string) => void;
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -52,6 +56,11 @@ function resolveRange(
 export function createUsageTrackerExtension(options: UsageTrackerExtensionOptions = {}): ExtensionFactory {
 	return function usageTrackerExtension(pi: ExtensionAPI): void {
 		const now = options.now ?? (() => new Date());
+		const writeOutput =
+			options.writeOutput ??
+			((text: string) => {
+				process.stdout.write(text);
+			});
 		let config: UsageTrackerConfig = loadUsageTrackerConfig({
 			cwd: process.cwd(),
 			env: options.env,
@@ -70,6 +79,54 @@ export function createUsageTrackerExtension(options: UsageTrackerExtensionOption
 				store = new LlmUsageStore(next.storageDir);
 			}
 		};
+
+		const emitReport = (text: string, ctx: ExtensionCommandContext): void => {
+			switch (ctx.mode) {
+				case "tui":
+				case "json":
+					pi.sendMessage(
+						{ customType: USAGE_REPORT_MESSAGE_TYPE, content: text, display: true },
+						{ triggerTurn: false },
+					);
+					return;
+				case "rpc":
+					pi.sendMessage(
+						{ customType: USAGE_REPORT_MESSAGE_TYPE, content: text, display: true },
+						{ triggerTurn: false },
+					);
+					ctx.ui.notify(text, "info");
+					return;
+				case "print":
+					if (ctx.hasUI) {
+						ctx.ui.notify(text, "info");
+					} else {
+						writeOutput(`${text}\n`);
+					}
+					return;
+			}
+		};
+
+		pi.registerMessageRenderer(USAGE_REPORT_MESSAGE_TYPE, (message, { outputPad }, theme) => {
+			const text =
+				typeof message.content === "string"
+					? message.content
+					: message.content
+							.filter((part): part is { type: "text"; text: string } => part.type === "text")
+							.map((part) => part.text)
+							.join("\n");
+			if (!text) return undefined;
+			const box = new Box(outputPad, 1, (line) => theme.bg("customMessageBg", line));
+			box.addChild(new Text(text, 0, 0));
+			return box;
+		});
+
+		// Exclude `/usage` display messages from LLM prompt context so they never consume tokens.
+		pi.on("context", (event) => {
+			const filtered = event.messages.filter(
+				(message) => !(message.role === "custom" && message.customType === USAGE_REPORT_MESSAGE_TYPE),
+			);
+			return filtered.length === event.messages.length ? undefined : { messages: filtered };
+		});
 
 		pi.on("session_start", (_event, ctx) => {
 			reloadConfigForCwd(ctx.cwd);
@@ -102,21 +159,21 @@ export function createUsageTrackerExtension(options: UsageTrackerExtensionOption
 
 				if (resolved.kind === "path") {
 					const files = store.listFiles();
-					ctx.ui.notify(
+					emitReport(
 						`用量目录: ${store.getStorageDir()}\n日志文件 (${files.length}): ${files.length > 0 ? files.join(", ") : "(暂无)"}`,
-						"info",
+						ctx,
 					);
 					return;
 				}
 
 				if (resolved.kind === "recent") {
 					const records = store.readRecords();
-					ctx.ui.notify(formatRecentUsage(records, resolved.limit), "info");
+					emitReport(formatRecentUsage(records, resolved.limit), ctx);
 					return;
 				}
 
 				const records = store.readRecords({ sinceMs: resolved.sinceMs });
-				ctx.ui.notify(formatUsageReport(records, resolved.label, store.getStorageDir()), "info");
+				emitReport(formatUsageReport(records, resolved.label, store.getStorageDir()), ctx);
 			},
 		});
 	};
